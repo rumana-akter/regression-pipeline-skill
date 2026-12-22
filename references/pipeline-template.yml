@@ -1,0 +1,196 @@
+# Azure Pipelines - <<SUITE_TITLE>> regression
+#
+# Runs every <<SUITE_TAG>> test in <<TEST_DIR>> on <<ENV_SUMMARY>>. <<TRIGGER_SUMMARY>>
+# Results land in the run's Tests tab and Allure Report tab, with the Playwright HTML report and failure
+# screenshots as artifacts, and a result card in the <<TEAMS_CHANNEL>> Teams channel.
+#
+# Logins come from the variable group <<VAR_GROUP>> (all secret): <<SECRET_NAMES>>.
+#
+# OPTIONAL (keep when the suite creates data): the step after the tests deletes what the run created, whatever
+# the result. Do not start two runs at the same time when the tests share one login or one set of test data.
+#
+# OPTIONAL (keep when tests depend on "today"): the app's day is <<APP_TIMEZONE>>. Do not start a run in the hour
+# before that midnight: a run that crosses it looks for today's data on the next day.
+name: <<RUN_NAME>>-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+# OPTIONAL scheduled run (cron is UTC). Uncomment to add it; manual runs stay possible. `always: true` runs even
+# when nothing changed on the branch.
+# schedules:
+#   - cron: '<<CRON_UTC>>'
+#     displayName: '<<SCHEDULE_NAME>>'
+#     branches:
+#       include: [<<DEFAULT_BRANCH>>]
+#     always: true
+
+parameters:
+  # OPTIONAL: remove for a single-environment suite and hard-code TEST_ENV below.
+  - name: testEnvironment
+    displayName: 'Test Environment'
+    type: string
+    default: '<<FIRST_ENV>>'
+    values:
+      <<ENV_VALUES>>              # e.g. - dev / - stage / - prod
+  # OPTIONAL: only when the suite can run on production and some cases write data.
+  - name: allowProdWrites
+    displayName: 'Production only: also run the cases that create or change data (needs approval)'
+    type: boolean
+    default: false
+  - name: specFile
+    displayName: 'Specs to run'
+    type: string
+    default: 'All'
+    values:
+      - All
+      <<SPEC_VALUES>>             # one line per spec file name without .spec.ts
+  - name: notifyAlways
+    displayName: 'Post the Teams card on pass too (off = only on failure)'
+    type: boolean
+    default: <<NOTIFY_ALWAYS>>
+
+variables:
+  - group: <<VAR_GROUP>>
+  - group: <<TEAMS_VAR_GROUP>>    # holds the secret <<TEAMS_WEBHOOK_VAR>>; may be the same group as above
+
+jobs:
+  - job: <<JOB_ID>>
+    displayName: '<<SUITE_TITLE>> Regression (${{ parameters.testEnvironment }}<<TENANT_LABEL>>)'
+    timeoutInMinutes: <<TIMEOUT_MIN>>
+    pool:
+      name: '<<POOL>>'
+      # The steps use bash and apt (playwright install --with-deps), so a Windows agent in a mixed pool would fail.
+      demands:
+        - Agent.OS -equals Linux
+    variables:
+      CI: true
+      ${{ if eq(parameters.specFile, 'All') }}:
+        testTarget: '<<TEST_DIR>>/'
+      ${{ if ne(parameters.specFile, 'All') }}:
+        testTarget: '<<TEST_DIR>>/${{ parameters.specFile }}.spec.ts'
+      # OPTIONAL prod write gate: on prod without approval, skip the write cases by tag.
+      ${{ if and(eq(parameters.testEnvironment, 'prod'), eq(parameters.allowProdWrites, false)) }}:
+        grepInvert: '--grep-invert <<WRITE_TAG>>'
+      ${{ else }}:
+        grepInvert: ''
+
+    steps:
+      - checkout: self
+        fetchDepth: 1
+
+      # Fails fast with one clear error instead of every test failing at login. An unset pipeline variable
+      # reaches the script as the literal text $(NAME). Values are never printed.
+      - bash: |
+          missing=""
+          for name in <<SECRET_NAMES_SPACE_SEPARATED>>; do
+            value="${!name:-}"
+            if [ -z "$value" ] || [[ "$value" == '$('* ]]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "##vso[task.logissue type=error]Variable group <<VAR_GROUP>> is missing:$missing"
+            exit 1
+          fi
+          echo "The logins are set."
+        displayName: 'Check the logins are set (${{ parameters.testEnvironment }})'
+        env:
+          <<SECRET_ENV_MAPPING>>  # NAME: $(NAME) per secret; per-env names can use ${{ upper(parameters.testEnvironment) }}
+
+      - task: NodeTool@0
+        displayName: 'Setup Node.js'
+        inputs:
+          versionSpec: '<<NODE_VERSION>>'
+
+      - bash: npm ci
+        displayName: 'Install Dependencies'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>'
+
+      - bash: npx playwright install --with-deps <<BROWSER_INSTALL>>
+        displayName: 'Install the browser'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>'
+
+      - bash: |
+          echo "##vso[task.setvariable variable=testsStarted]true"
+          npx playwright test "$(testTarget)" --project=<<PW_PROJECT>> --grep <<SUITE_TAG>> $(grepInvert)
+        displayName: 'Run <<SUITE_TITLE>> Regression (${{ parameters.testEnvironment }}, ${{ parameters.specFile }})'
+        workingDirectory: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>'
+        env:
+          TEST_ENV: ${{ parameters.testEnvironment }}
+          BROWSER_HEADLESS: 'true'
+          <<EXTRA_TEST_ENV>>      # tenant / account id, flags that select the logins from variables
+          <<SECRET_ENV_MAPPING>>
+
+      # OPTIONAL cleanup: deletes the data the run created, whatever the test result. Its own reporter and output
+      # folder leave the run's results and reports untouched.
+      - bash: |
+          npx playwright test <<CLEANUP_SPEC>> --project=<<PW_PROJECT>> --reporter=list --output=test-results-cleanup \
+            || { [ -d test-results-cleanup ] && echo "##vso[task.setvariable variable=cleanupResultsGenerated]true"; exit 1; }
+        displayName: 'Delete the test data (${{ parameters.testEnvironment }})'
+        condition: and(always(), eq(variables['testsStarted'], 'true'))
+        workingDirectory: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>'
+        env:
+          TEST_ENV: ${{ parameters.testEnvironment }}
+          BROWSER_HEADLESS: 'true'
+          <<CLEANUP_FLAG>>: 'true'
+          <<EXTRA_TEST_ENV>>
+          <<SECRET_ENV_MAPPING>>
+
+      - task: PublishTestResults@2
+        displayName: 'Publish Test Results'
+        condition: always()
+        inputs:
+          testResultsFormat: 'JUnit'
+          testResultsFiles: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>/<<JUNIT_GLOB>>'
+          mergeTestResults: true
+          testRunTitle: '<<SUITE_TITLE>> Regression - ${{ parameters.testEnvironment }} - ${{ parameters.specFile }}'
+
+      # The publish steps below run only when the test step produced output, so a failed login check is the only error.
+      - bash: |
+          set -e
+          if [ -d "allure-results" ]; then
+            npx allure generate allure-results --clean -o allure-report
+            echo "##vso[task.setvariable variable=allureReportGenerated]true"
+          else
+            echo "No allure-results directory found - skipping report generation."
+          fi
+          if [ -d "playwright-report" ]; then echo "##vso[task.setvariable variable=playwrightReportGenerated]true"; fi
+          if [ -d "test-results" ]; then echo "##vso[task.setvariable variable=testResultsGenerated]true"; fi
+        displayName: 'Generate Allure Report'
+        condition: always()
+        workingDirectory: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>'
+
+      - task: PublishAllureReport@2
+        displayName: 'Publish Allure Report Tab'
+        condition: and(always(), eq(variables['allureReportGenerated'], 'true'))
+        inputs:
+          testResultsDir: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>/allure-results'
+
+      - task: PublishPipelineArtifact@1
+        displayName: 'Publish Playwright HTML Report'
+        condition: and(always(), eq(variables['playwrightReportGenerated'], 'true'))
+        inputs:
+          targetPath: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>/playwright-report'
+          artifactName: 'playwright-report-<<RUN_NAME>>-${{ parameters.testEnvironment }}'
+          publishLocation: 'pipeline'
+
+      # Screenshots and page snapshots of failed tests.
+      - task: PublishPipelineArtifact@1
+        displayName: 'Publish Failure Screenshots'
+        condition: and(failed(), eq(variables['testResultsGenerated'], 'true'))
+        inputs:
+          targetPath: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>/test-results'
+          artifactName: 'test-results-<<RUN_NAME>>-${{ parameters.testEnvironment }}'
+          publishLocation: 'pipeline'
+
+      # OPTIONAL (with cleanup): screenshots of a failed cleanup, so data it left behind can be traced.
+      - task: PublishPipelineArtifact@1
+        displayName: 'Publish Cleanup Failure Screenshots'
+        condition: and(always(), eq(variables['cleanupResultsGenerated'], 'true'))
+        inputs:
+          targetPath: '$(System.DefaultWorkingDirectory)/<<APP_DIR>>/test-results-cleanup'
+          artifactName: 'test-results-<<RUN_NAME>>-cleanup-${{ parameters.testEnvironment }}'
+          publishLocation: 'pipeline'
+
+      # Teams result card: LAST step, so it reports the final counts. Use ONE of the two forms in
+      # references/teams-notification.md (the project's shared step template, or the self-contained step).
+      <<TEAMS_STEP>>
